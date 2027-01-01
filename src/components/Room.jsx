@@ -1,4 +1,5 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { supabase } from '../supabaseClient';
 import {
   Mic,
   MicOff,
@@ -15,11 +16,20 @@ import {
   Minimize2,
   PictureInPicture2,
   Cookie,
+  Users,
 } from 'lucide-react';
 import Snowfall from './Snowfall';
 
+const ROOM_ID = 'main-room';
 const TWENTY_MINUTES_SECONDS = 20 * 60;
 const COOKIES_PER_SESSION = 5;
+
+const ICE_SERVERS = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ],
+};
 
 export default function Room({
   user,
@@ -34,20 +44,40 @@ export default function Room({
   const [facingMode, setFacingMode] = useState('user');
   const [localStream, setLocalStream] = useState(null);
   const [screenStream, setScreenStream] = useState(null);
+  const [remoteScreenStream, setRemoteScreenStream] = useState(null);
+  const [remoteCamStream, setRemoteCamStream] = useState(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showPiPCamera, setShowPiPCamera] = useState(true);
   const [secondsWatched, setSecondsWatched] = useState(0);
   const [messages, setMessages] = useState([]);
   const [newMessage, setNewMessage] = useState('');
+  const [onlineUsers, setOnlineUsers] = useState([]);
+  const [isChannelReady, setIsChannelReady] = useState(false);
 
   const localVideoRef = useRef(null);
   const pipVideoRef = useRef(null);
+  const remoteCamVideoRef = useRef(null);
   const screenVideoRef = useRef(null);
   const screenStageRef = useRef(null);
+  const chatEndRef = useRef(null);
+
+  const channelRef = useRef(null);
+  const peersRef = useRef({});
+  const localStreamRef = useRef(null);
+  const screenStreamRef = useRef(null);
 
   const isChristmas = theme === 'christmas';
 
-  // Нарахування +5 печеньок за кожні 20 хвилин перегляду у кімнаті
+  // Актуальні посилання на потоки для WebRTC
+  useEffect(() => {
+    localStreamRef.current = localStream;
+  }, [localStream]);
+
+  useEffect(() => {
+    screenStreamRef.current = screenStream;
+  }, [screenStream]);
+
+  // Нарахування +5 печеньок за кожні 20 хвилин
   useEffect(() => {
     const interval = setInterval(() => {
       setSecondsWatched((prev) => {
@@ -59,7 +89,6 @@ export default function Room({
         return next;
       });
     }, 1000);
-
     return () => clearInterval(interval);
   }, [onEarnCookies]);
 
@@ -72,36 +101,303 @@ export default function Room({
     !!navigator.mediaDevices &&
     typeof navigator.mediaDevices.getDisplayMedia === 'function';
 
+  // Прив'язка відео до елементів
   useEffect(() => {
-    if (localVideoRef.current) {
-      localVideoRef.current.srcObject = localStream;
+    if (localVideoRef.current) localVideoRef.current.srcObject = localStream;
+    if (pipVideoRef.current) pipVideoRef.current.srcObject = localStream;
+  }, [localStream, isCamOn, screenStream, remoteScreenStream, showPiPCamera]);
+
+  useEffect(() => {
+    if (remoteCamVideoRef.current) {
+      remoteCamVideoRef.current.srcObject = remoteCamStream;
     }
-    if (pipVideoRef.current) {
-      pipVideoRef.current.srcObject = localStream;
-    }
-  }, [localStream, isCamOn, screenStream, showPiPCamera]);
+  }, [remoteCamStream]);
 
   useEffect(() => {
     if (screenVideoRef.current) {
-      screenVideoRef.current.srcObject = screenStream;
+      screenVideoRef.current.srcObject = screenStream || remoteScreenStream || null;
     }
-  }, [screenStream]);
+  }, [screenStream, remoteScreenStream]);
 
+  // Автопрокрутка чату вниз
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages]);
+
+  // Повний екран
   useEffect(() => {
     const handleFullscreenChange = () => {
       setIsFullscreen(Boolean(document.fullscreenElement));
     };
-
     document.addEventListener('fullscreenchange', handleFullscreenChange);
     return () => document.removeEventListener('fullscreenchange', handleFullscreenChange);
   }, []);
 
+  // Завантаження історії повідомлень з Supabase
+  useEffect(() => {
+    const loadMessages = async () => {
+      const { data, error } = await supabase
+        .from('room_messages')
+        .select('*')
+        .eq('room_id', ROOM_ID)
+        .order('created_at', { ascending: true })
+        .limit(100);
+
+      if (!error && data) {
+        setMessages(
+          data.map((m) => ({
+            id: m.id,
+            sender: m.sender_name,
+            userId: m.user_id,
+            text: m.text,
+            createdAt: m.created_at,
+          }))
+        );
+      }
+    };
+    loadMessages();
+  }, []);
+
+  // Створення / отримання WebRTC-з'єднання з конкретним учасником
+  const getOrCreatePeer = useCallback(
+    (peerId, isInitiator = false) => {
+      if (peersRef.current[peerId]) return peersRef.current[peerId];
+
+      const pc = new RTCPeerConnection(ICE_SERVERS);
+      peersRef.current[peerId] = pc;
+
+      // Додаємо локальні треки камери/мікрофона, якщо є
+      if (localStreamRef.current) {
+        localStreamRef.current.getTracks().forEach((track) => {
+          pc.addTrack(track, localStreamRef.current);
+        });
+      }
+
+      // Додаємо локальний екран, якщо зараз транслюємо
+      if (screenStreamRef.current) {
+        screenStreamRef.current.getTracks().forEach((track) => {
+          pc.addTrack(track, screenStreamRef.current);
+        });
+      }
+
+      // Отримання вхідного потоку від співрозмовника
+      pc.ontrack = (event) => {
+        const stream = event.streams[0];
+        if (!stream) return;
+
+        // Якщо трек має велику роздільність або схожий на екран — показуємо в головному вікні
+        const videoTrack = stream.getVideoTracks()[0];
+        const label = videoTrack?.label?.toLowerCase() || '';
+        const settings = videoTrack?.getSettings?.() || {};
+        const looksLikeScreen =
+          label.includes('screen') ||
+          label.includes('window') ||
+          label.includes('tab') ||
+          label.includes('display') ||
+          (settings.width && settings.width >= 1024);
+
+        if (looksLikeScreen) {
+          setRemoteScreenStream(stream);
+        } else {
+          setRemoteCamStream(stream);
+        }
+      };
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate && channelRef.current) {
+          channelRef.current.send({
+            type: 'broadcast',
+            event: 'webrtc-ice',
+            payload: {
+              from: user.id,
+              to: peerId,
+              candidate: event.candidate,
+            },
+          });
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          delete peersRef.current[peerId];
+        }
+      };
+
+      if (isInitiator) {
+        pc.onnegotiationneeded = async () => {
+          try {
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            channelRef.current?.send({
+              type: 'broadcast',
+              event: 'webrtc-offer',
+              payload: { from: user.id, to: peerId, offer },
+            });
+          } catch (err) {
+            console.error('Помилка створення WebRTC offer:', err);
+          }
+        };
+      }
+
+      return pc;
+    },
+    [user.id]
+  );
+
+  // Реакція на зміну локальних потоків (відправляємо оновлення іншому учаснику)
+  const renegociateWithAllPeers = useCallback(async () => {
+    const peerIds = Object.keys(peersRef.current);
+    for (const peerId of peerIds) {
+      const pc = peersRef.current[peerId];
+      if (!pc) continue;
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        channelRef.current?.send({
+          type: 'broadcast',
+          event: 'webrtc-offer',
+          payload: { from: user.id, to: peerId, offer },
+        });
+      } catch (err) {
+        console.error('Помилка ренегоціації WebRTC:', err);
+      }
+    }
+  }, [user.id]);
+
+  // Підключення до єдиної кімнати Supabase Realtime (Presence + Чат + WebRTC Signaling)
+  useEffect(() => {
+    const channel = supabase.channel(`room:${ROOM_ID}`, {
+      config: {
+        presence: { key: user.id },
+        broadcast: { self: false },
+      },
+    });
+
+    channelRef.current = channel;
+
+    const syncPresence = () => {
+      const state = channel.presenceState();
+      const users = [];
+      Object.values(state).forEach((entries) => {
+        if (entries && entries.length > 0) {
+          users.push(entries[0]);
+        }
+      });
+      setOnlineUsers(users);
+    };
+
+    channel
+      .on('presence', { event: 'sync' }, syncPresence)
+      .on('presence', { event: 'join' }, ({ key, newPresences }) => {
+        syncPresence();
+        if (key !== user.id) {
+          // Щоб уникнути колізій, ініціатором виступає той, у кого id менший за алфавітом
+          const isInitiator = user.id < key;
+          if (isInitiator) {
+            const pc = getOrCreatePeer(key, true);
+            pc.createOffer()
+              .then((offer) => pc.setLocalDescription(offer))
+              .then(() => {
+                channel.send({
+                  type: 'broadcast',
+                  event: 'webrtc-offer',
+                  payload: { from: user.id, to: key, offer: pc.localDescription },
+                });
+              })
+              .catch(console.error);
+          }
+        }
+      })
+      .on('presence', { event: 'leave' }, ({ key }) => {
+        syncPresence();
+        if (peersRef.current[key]) {
+          peersRef.current[key].close();
+          delete peersRef.current[key];
+        }
+        if (key !== user.id) {
+          setRemoteCamStream(null);
+          setRemoteScreenStream(null);
+        }
+      })
+      // Сигналінг WebRTC
+      .on('broadcast', { event: 'webrtc-offer' }, async ({ payload }) => {
+        if (payload.to !== user.id) return;
+        const pc = getOrCreatePeer(payload.from, false);
+        try {
+          await pc.setRemoteDescription(new RTCSessionDescription(payload.offer));
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          channel.send({
+            type: 'broadcast',
+            event: 'webrtc-answer',
+            payload: { from: user.id, to: payload.from, answer },
+          });
+        } catch (err) {
+          console.error('Помилка обробки offer:', err);
+        }
+      })
+      .on('broadcast', { event: 'webrtc-answer' }, async ({ payload }) => {
+        if (payload.to !== user.id) return;
+        const pc = peersRef.current[payload.from];
+        if (!pc) return;
+        try {
+          await pc.setRemoteDescription(new RTCSessionDescription(payload.answer));
+        } catch (err) {
+          console.error('Помилка обробки answer:', err);
+        }
+      })
+      .on('broadcast', { event: 'webrtc-ice' }, async ({ payload }) => {
+        if (payload.to !== user.id) return;
+        const pc = peersRef.current[payload.from];
+        if (!pc) return;
+        try {
+          await pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
+        } catch (err) {
+          console.error('Помилка додавання ICE candidate:', err);
+        }
+      })
+      // Живі повідомлення в чаті (також дублюються в таблиці)
+      .on('broadcast', { event: 'chat-message' }, ({ payload }) => {
+        setMessages((prev) => {
+          if (prev.some((m) => m.id === payload.id)) return prev;
+          return [...prev, payload];
+        });
+      })
+      .on('broadcast', { event: 'screen-stopped' }, () => {
+        setRemoteScreenStream(null);
+      })
+      .subscribe(async (status) => {
+        if (status === 'SUBSCRIBED') {
+          setIsChannelReady(true);
+          await channel.track({
+            id: user.id,
+            name: user.name,
+            avatar: user.avatar || null,
+            isCamOn: false,
+            isSharing: false,
+          });
+        }
+      });
+
+    return () => {
+      Object.values(peersRef.current).forEach((pc) => pc.close());
+      peersRef.current = {};
+      supabase.removeChannel(channel);
+      channelRef.current = null;
+      setIsChannelReady(false);
+    };
+  }, [user.id, user.name, user.avatar, getOrCreatePeer]);
+
+  // Очищення медіа при виході
   useEffect(() => {
     return () => {
-      localStream?.getTracks().forEach((track) => track.stop());
-      screenStream?.getTracks().forEach((track) => track.stop());
+      localStreamRef.current?.getTracks().forEach((track) => track.stop());
+      screenStreamRef.current?.getTracks().forEach((track) => track.stop());
     };
-  }, [localStream, screenStream]);
+  }, []);
+
+  const otherParticipant = onlineUsers.find((u) => u.id !== user.id) || null;
+  const activeScreenStream = screenStream || remoteScreenStream;
 
   const toggleTheme = () => {
     if (!setTheme) return;
@@ -111,7 +407,6 @@ export default function Room({
   const toggleFullscreen = async () => {
     const target = screenStageRef.current;
     if (!target) return;
-
     try {
       if (!document.fullscreenElement && !isFullscreen) {
         if (target.requestFullscreen) {
@@ -134,7 +429,7 @@ export default function Room({
 
   const toggleCamera = async (customFacingMode = facingMode) => {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      alert('Браузер заблокував доступ до камери. Відкрий сайт у звичайному браузері по HTTPS.');
+      alert('Браузер заблокував доступ до камери. Відкрий сайт по HTTPS.');
       return;
     }
 
@@ -144,18 +439,29 @@ export default function Room({
     } else {
       try {
         localStream?.getVideoTracks().forEach((track) => track.stop());
-
         const stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: customFacingMode },
           audio: isMicOn,
         });
-
         setLocalStream(stream);
         setFacingMode(customFacingMode);
         setIsCamOn(true);
+
+        // Додаємо треки до існуючих WebRTC-з'єднань
+        Object.values(peersRef.current).forEach((pc) => {
+          stream.getTracks().forEach((track) => {
+            const sender = pc.getSenders().find((s) => s.track?.kind === track.kind);
+            if (sender) {
+              sender.replaceTrack(track);
+            } else {
+              pc.addTrack(track, stream);
+            }
+          });
+        });
+        await renegociateWithAllPeers();
       } catch (err) {
         console.error('Помилка доступу до камери:', err);
-        alert('Не вдалося отримати доступ до камери. Перевір дозволи у налаштуваннях браузера.');
+        alert('Не вдалося отримати доступ до камери. Перевір дозволи у браузері.');
       }
     }
   };
@@ -167,7 +473,7 @@ export default function Room({
 
   const toggleMic = async () => {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      alert('Мікрофон доступний лише у захищеному браузері по HTTPS.');
+      alert('Мікрофон доступний лише по HTTPS.');
       return;
     }
 
@@ -183,20 +489,42 @@ export default function Room({
           setLocalStream(audioStream);
         }
         setIsMicOn(true);
+
+        Object.values(peersRef.current).forEach((pc) => {
+          audioStream.getAudioTracks().forEach((track) => {
+            const sender = pc.getSenders().find((s) => s.track?.kind === 'audio');
+            if (sender) {
+              sender.replaceTrack(track);
+            } else {
+              pc.addTrack(track, localStream || audioStream);
+            }
+          });
+        });
+        await renegociateWithAllPeers();
       } catch (err) {
         alert('Не вдалося увімкнути мікрофон: ' + err.message);
       }
     }
   };
 
-  const toggleScreenShare = async () => {
-    if (screenStream) {
-      screenStream.getTracks().forEach((track) => track.stop());
+  const stopScreenShare = useCallback(() => {
+    if (screenStreamRef.current) {
+      screenStreamRef.current.getTracks().forEach((track) => track.stop());
       setScreenStream(null);
       setIsFullscreen(false);
+      channelRef.current?.send({
+        type: 'broadcast',
+        event: 'screen-stopped',
+        payload: { from: user.id },
+      });
+    }
+  }, [user.id]);
+
+  const toggleScreenShare = async () => {
+    if (screenStream) {
+      stopScreenShare();
       return;
     }
-
     if (!canShareScreen) return;
 
     try {
@@ -204,22 +532,58 @@ export default function Room({
         video: true,
         audio: true,
       });
+
       stream.getVideoTracks()[0].onended = () => {
-        setScreenStream(null);
-        setIsFullscreen(false);
+        stopScreenShare();
       };
+
       setScreenStream(stream);
       setShowPiPCamera(true);
+
+      // Додаємо треки екрана всім підключеним учасникам
+      Object.values(peersRef.current).forEach((pc) => {
+        stream.getTracks().forEach((track) => {
+          pc.addTrack(track, stream);
+        });
+      });
+      await renegociateWithAllPeers();
     } catch (err) {
       console.error('Трансляцію скасовано:', err);
     }
   };
 
-  const handleSendMessage = (e) => {
+  const handleSendMessage = async (e) => {
     e.preventDefault();
-    if (!newMessage.trim()) return;
-    setMessages([...messages, { id: Date.now(), sender: user.name, text: newMessage }]);
+    const text = newMessage.trim();
+    if (!text) return;
+
+    const msgObj = {
+      id: crypto.randomUUID(),
+      sender: user.name,
+      userId: user.id,
+      text,
+      createdAt: new Date().toISOString(),
+    };
+
+    // Миттєво показуємо у себе
+    setMessages((prev) => [...prev, msgObj]);
     setNewMessage('');
+
+    // Розсилаємо миттєво через Realtime
+    channelRef.current?.send({
+      type: 'broadcast',
+      event: 'chat-message',
+      payload: msgObj,
+    });
+
+    // Зберігаємо в історію Supabase
+    await supabase.from('room_messages').insert({
+      id: msgObj.id,
+      room_id: ROOM_ID,
+      user_id: user.id,
+      sender_name: user.name,
+      text: msgObj.text,
+    });
   };
 
   const panelClass = isChristmas
@@ -248,11 +612,23 @@ export default function Room({
 
       {/* ЛІВА ЧАСТИНА: Головний екран перегляду та нижня панель керування */}
       <div className={`flex-1 flex flex-col justify-between border rounded-2xl p-4 relative z-10 ${panelClass}`}>
-        {/* Верхній рядок кімнати з балансом печеньок і прогресом до +5 печеньок за 20 хв */}
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="inline-flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-300/30 text-amber-200 font-bold">
-            <Cookie className="w-4 h-4" strokeWidth={2.2} />
-            <span>{cookies} печеньок</span>
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className="inline-flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-300/30 text-amber-200 font-bold">
+              <Cookie className="w-4 h-4" strokeWidth={2.2} />
+              <span>{cookies} печеньок</span>
+            </div>
+
+            <div
+              className={`inline-flex items-center space-x-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-medium ${
+                isChannelReady
+                  ? 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
+                  : 'bg-slate-800 border-slate-700 text-slate-400'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5" strokeWidth={2.2} />
+              <span>В кімнаті: {onlineUsers.length || 1}</span>
+            </div>
           </div>
 
           <div className="text-[11px] opacity-80">
@@ -267,7 +643,7 @@ export default function Room({
             isFullscreen ? 'fixed inset-0 z-50 rounded-none min-h-screen border-0 bg-black' : ''
           }`}
         >
-          {screenStream ? (
+          {activeScreenStream ? (
             <>
               <video
                 ref={screenVideoRef}
@@ -281,7 +657,6 @@ export default function Room({
                   type="button"
                   onClick={() => setShowPiPCamera((prev) => !prev)}
                   className="press-btn px-3 py-2 rounded-xl bg-slate-950/80 hover:bg-slate-900 border border-white/15 text-xs font-medium text-white backdrop-blur-md inline-flex items-center space-x-1.5"
-                  title={showPiPCamera ? 'Сховати вікно камери над екраном' : 'Показати камеру над екраном'}
                 >
                   <PictureInPicture2 className="w-4 h-4" strokeWidth={2.2} />
                   <span className="hidden sm:inline">{showPiPCamera ? 'Сховати камеру' : 'Камера'}</span>
@@ -291,7 +666,6 @@ export default function Room({
                   type="button"
                   onClick={toggleFullscreen}
                   className="press-btn p-2.5 rounded-xl bg-slate-950/80 hover:bg-slate-900 border border-white/15 text-white backdrop-blur-md"
-                  title={isFullscreen ? 'Вийти з повноекранного режиму' : 'На весь екран'}
                 >
                   {isFullscreen ? (
                     <Minimize2 className="w-4 h-4" strokeWidth={2.2} />
@@ -390,9 +764,9 @@ export default function Room({
               title={isMicOn ? 'Вимкнути мікрофон' : 'Увімкнути мікрофон'}
             >
               {isMicOn ? (
-                <Mic className="w-5 h-5 transition-transform group-hover:scale-110" strokeWidth={2.2} />
+                <Mic className="w-5 h-5" strokeWidth={2.2} />
               ) : (
-                <MicOff className="w-5 h-5 transition-transform group-hover:scale-110" strokeWidth={2.2} />
+                <MicOff className="w-5 h-5" strokeWidth={2.2} />
               )}
             </button>
 
@@ -404,9 +778,9 @@ export default function Room({
               title={isCamOn ? 'Вимкнути камеру' : 'Увімкнути камеру'}
             >
               {isCamOn ? (
-                <Video className="w-5 h-5 transition-transform group-hover:scale-110" strokeWidth={2.2} />
+                <Video className="w-5 h-5" strokeWidth={2.2} />
               ) : (
-                <VideoOff className="w-5 h-5 transition-transform group-hover:scale-110" strokeWidth={2.2} />
+                <VideoOff className="w-5 h-5" strokeWidth={2.2} />
               )}
             </button>
 
@@ -414,21 +788,17 @@ export default function Room({
               <button
                 onClick={switchPhoneCamera}
                 className={`press-btn group p-3 rounded-xl border ${idleBtnClass}`}
-                title="Перемкнути камеру (фронтальна / основна)"
+                title="Перемкнути камеру"
               >
-                <SwitchCamera
-                  className="w-5 h-5 transition-transform group-hover:rotate-180 duration-300"
-                  strokeWidth={2.2}
-                />
+                <SwitchCamera className="w-5 h-5" strokeWidth={2.2} />
               </button>
             )}
 
-            {screenStream && (
+            {activeScreenStream && (
               <button
                 type="button"
                 onClick={toggleFullscreen}
                 className={`press-btn group px-3.5 py-2.5 rounded-xl border text-xs font-medium inline-flex items-center space-x-2 ${idleBtnClass}`}
-                title={isFullscreen ? 'Вийти з повноекранного режиму' : 'Розгорнути екран на весь екран'}
               >
                 {isFullscreen ? (
                   <>
@@ -449,22 +819,15 @@ export default function Room({
                 type="button"
                 onClick={toggleTheme}
                 className={`press-btn group px-3.5 py-2.5 rounded-xl border text-xs font-medium inline-flex items-center space-x-2 ${idleBtnClass}`}
-                title="Перемкнути тему оформлення"
               >
                 {isChristmas ? (
                   <>
-                    <Snowflake
-                      className="w-4 h-4 transition-transform group-hover:rotate-45"
-                      strokeWidth={2.2}
-                    />
+                    <Snowflake className="w-4 h-4" strokeWidth={2.2} />
                     <span>Новорічна</span>
                   </>
                 ) : (
                   <>
-                    <MoonStar
-                      className="w-4 h-4 transition-transform group-hover:-rotate-12"
-                      strokeWidth={2.2}
-                    />
+                    <MoonStar className="w-4 h-4" strokeWidth={2.2} />
                     <span>Звичайна</span>
                   </>
                 )}
@@ -478,7 +841,7 @@ export default function Room({
                 onClick={toggleScreenShare}
                 className={`press-btn group text-xs font-medium px-4 py-3 rounded-xl flex items-center space-x-2 border ${primaryBtnClass}`}
               >
-                <Cast className="w-4 h-4 transition-transform group-hover:scale-110" strokeWidth={2.2} />
+                <Cast className="w-4 h-4" strokeWidth={2.2} />
                 <span>{screenStream ? 'Зупинити показ' : 'Поділитися екраном'}</span>
               </button>
             )}
@@ -488,16 +851,13 @@ export default function Room({
               className="press-btn group p-3 bg-red-600/15 hover:bg-red-600 text-red-300 hover:text-white rounded-xl border border-red-400/25"
               title="Вийти в меню"
             >
-              <LogOut
-                className="w-5 h-5 transition-transform group-hover:translate-x-0.5"
-                strokeWidth={2.2}
-              />
+              <LogOut className="w-5 h-5" strokeWidth={2.2} />
             </button>
           </div>
         </div>
       </div>
 
-      {/* ПРАВА ЧАСТИНА: Камери учасників + Чат */}
+      {/* ПРАВА ЧАСТИНА: Камери учасників + Спільний чат */}
       <div className="w-full lg:w-80 flex flex-col gap-4 relative z-10">
         <div className={`border rounded-2xl p-4 space-y-3 ${panelClass}`}>
           <h4
@@ -505,9 +865,10 @@ export default function Room({
               isChristmas ? 'text-red-200/85' : 'text-slate-400'
             }`}
           >
-            Камери учасників
+            Камери учасників ({onlineUsers.length || 1})
           </h4>
 
+          {/* Твоя камера */}
           <div
             className={`relative border rounded-xl aspect-video overflow-hidden flex items-center justify-center ${innerSurfaceClass}`}
           >
@@ -551,33 +912,57 @@ export default function Room({
             </div>
           </div>
 
+          {/* Другий учасник (Христя / твій телефон) */}
           <div
             className={`relative border rounded-xl aspect-video overflow-hidden flex items-center justify-center ${innerSurfaceClass}`}
           >
+            {remoteCamStream ? (
+              <video
+                ref={remoteCamVideoRef}
+                autoPlay
+                playsInline
+                className="w-full h-full object-cover"
+              />
+            ) : otherParticipant?.avatar ? (
+              <img
+                src={otherParticipant.avatar}
+                alt={otherParticipant.name}
+                style={{ width: 80, height: 80 }}
+                className="rounded-full object-cover border-2 border-emerald-400/70 shadow-lg"
+              />
+            ) : (
+              <div
+                style={{ width: 64, height: 64 }}
+                className={`rounded-full flex items-center justify-center text-sm font-bold ${
+                  isChristmas ? 'bg-red-900/60 text-red-200' : 'bg-slate-800/80 text-slate-400'
+                }`}
+              >
+                {otherParticipant ? otherParticipant.name?.[0]?.toUpperCase() : 'Х'}
+              </div>
+            )}
+
             <div
-              style={{ width: 64, height: 64 }}
-              className={`rounded-full flex items-center justify-center text-sm font-bold ${
-                isChristmas ? 'bg-red-900/60 text-red-200' : 'bg-slate-800/80 text-slate-400'
-              }`}
-            >
-              Х
-            </div>
-            <div
-              className={`absolute bottom-2 left-2 backdrop-blur-sm px-2.5 py-1 rounded-lg border ${
+              className={`absolute bottom-2 left-2 backdrop-blur-sm px-2.5 py-1 rounded-lg border flex items-center space-x-1.5 ${
                 isChristmas ? 'bg-red-950/90 border-red-300/25' : 'bg-slate-950/85 border-slate-800'
               }`}
             >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  otherParticipant ? 'bg-emerald-500' : 'bg-slate-500'
+                }`}
+              ></span>
               <span
                 className={`text-[11px] font-medium ${
                   isChristmas ? 'text-red-100' : 'text-slate-300'
                 }`}
               >
-                Очікування учасника...
+                {otherParticipant ? `${otherParticipant.name} (в мережі)` : 'Очікування учасника...'}
               </span>
             </div>
           </div>
         </div>
 
+        {/* Спільний чат */}
         <div
           className={`flex-1 border rounded-2xl p-4 flex flex-col justify-between min-h-[260px] ${panelClass}`}
         >
@@ -586,39 +971,47 @@ export default function Room({
               isChristmas ? 'text-red-200/85' : 'text-slate-400'
             }`}
           >
-            Чат кімнати
+            Спільний чат кімнати
           </h4>
 
-          <div className="flex-1 overflow-y-auto space-y-2 my-2 pr-1">
+          <div className="flex-1 overflow-y-auto space-y-2 my-2 pr-1 max-h-60">
             {messages.length === 0 ? (
               <p
                 className={`text-xs italic text-center my-auto pt-12 ${
                   isChristmas ? 'text-red-200/60' : 'text-slate-500'
                 }`}
               >
-                Тут будуть повідомлення...
+                Тут будуть ваші повідомлення...
               </p>
             ) : (
-              messages.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={`border rounded-xl p-2.5 text-xs ${
-                    isChristmas
-                      ? 'bg-red-950/85 border-red-300/20'
-                      : 'bg-slate-950 border-slate-800/80'
-                  }`}
-                >
-                  <span
-                    className={`font-semibold block mb-0.5 ${
-                      isChristmas ? 'text-red-200' : 'text-indigo-400'
+              messages.map((msg) => {
+                const isMine = msg.userId === user.id;
+                return (
+                  <div
+                    key={msg.id}
+                    className={`border rounded-xl p-2.5 text-xs ${
+                      isMine
+                        ? isChristmas
+                          ? 'bg-red-800/50 border-red-300/30 ml-4'
+                          : 'bg-indigo-600/20 border-indigo-500/30 ml-4'
+                        : isChristmas
+                        ? 'bg-red-950/85 border-red-300/20 mr-4'
+                        : 'bg-slate-950 border-slate-800/80 mr-4'
                     }`}
                   >
-                    {msg.sender}
-                  </span>
-                  <span className={isChristmas ? 'text-red-50' : 'text-slate-200'}>{msg.text}</span>
-                </div>
-              ))
+                    <span
+                      className={`font-semibold block mb-0.5 ${
+                        isChristmas ? 'text-red-200' : 'text-indigo-400'
+                      }`}
+                    >
+                      {msg.sender}
+                    </span>
+                    <span className={isChristmas ? 'text-red-50' : 'text-slate-200'}>{msg.text}</span>
+                  </div>
+                );
+              })
             )}
+            <div ref={chatEndRef} />
           </div>
 
           <form onSubmit={handleSendMessage} className="flex items-center space-x-2 pt-2">
@@ -638,10 +1031,7 @@ export default function Room({
               className={`press-btn group p-2.5 rounded-xl ${primaryBtnClass}`}
               title="Надіслати повідомлення"
             >
-              <SendHorizontal
-                className="w-4 h-4 transition-transform group-hover:translate-x-0.5"
-                strokeWidth={2.2}
-              />
+              <SendHorizontal className="w-4 h-4" strokeWidth={2.2} />
             </button>
           </form>
         </div>
