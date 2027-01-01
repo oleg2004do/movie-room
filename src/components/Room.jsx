@@ -17,6 +17,7 @@ import {
   PictureInPicture2,
   Cookie,
   Users,
+  Volume2,
 } from 'lucide-react';
 import Snowfall from './Snowfall';
 
@@ -28,6 +29,8 @@ const ICE_SERVERS = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    // За потреби додай свій TURN-сервер для мобільних мереж:
+    // { urls: 'turn:YOUR_TURN_HOST:3478', username: '...', credential: '...' },
   ],
 };
 
@@ -46,6 +49,8 @@ export default function Room({
   const [screenStream, setScreenStream] = useState(null);
   const [remoteScreenStream, setRemoteScreenStream] = useState(null);
   const [remoteCamStream, setRemoteCamStream] = useState(null);
+  const [remoteAudioStream, setRemoteAudioStream] = useState(null);
+  const [needsAudioUnlock, setNeedsAudioUnlock] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showPiPCamera, setShowPiPCamera] = useState(true);
   const [secondsWatched, setSecondsWatched] = useState(0);
@@ -57,18 +62,20 @@ export default function Room({
   const localVideoRef = useRef(null);
   const pipVideoRef = useRef(null);
   const remoteCamVideoRef = useRef(null);
+  const remoteAudioRef = useRef(null);
   const screenVideoRef = useRef(null);
   const screenStageRef = useRef(null);
   const chatEndRef = useRef(null);
 
   const channelRef = useRef(null);
-  const peersRef = useRef({});
+  // peersRef[kind][peerId] = RTCPeerConnection, де kind: 'cam' | 'screen'
+  const peersRef = useRef({ cam: {}, screen: {} });
+  const pendingIceRef = useRef({ cam: {}, screen: {} });
   const localStreamRef = useRef(null);
   const screenStreamRef = useRef(null);
 
   const isChristmas = theme === 'christmas';
 
-  // Актуальні посилання на потоки для WebRTC
   useEffect(() => {
     localStreamRef.current = localStream;
   }, [localStream]);
@@ -77,7 +84,7 @@ export default function Room({
     screenStreamRef.current = screenStream;
   }, [screenStream]);
 
-  // Нарахування +5 печеньок за кожні 20 хвилин
+  // Таймер печеньок: +5 за кожні 20 хвилин
   useEffect(() => {
     const interval = setInterval(() => {
       setSecondsWatched((prev) => {
@@ -101,7 +108,6 @@ export default function Room({
     !!navigator.mediaDevices &&
     typeof navigator.mediaDevices.getDisplayMedia === 'function';
 
-  // Прив'язка відео до елементів
   useEffect(() => {
     if (localVideoRef.current) localVideoRef.current.srcObject = localStream;
     if (pipVideoRef.current) pipVideoRef.current.srcObject = localStream;
@@ -114,17 +120,25 @@ export default function Room({
   }, [remoteCamStream]);
 
   useEffect(() => {
+    const audioEl = remoteAudioRef.current;
+    if (!audioEl || !remoteAudioStream) return;
+    audioEl.srcObject = remoteAudioStream;
+    audioEl
+      .play()
+      .then(() => setNeedsAudioUnlock(false))
+      .catch(() => setNeedsAudioUnlock(true));
+  }, [remoteAudioStream]);
+
+  useEffect(() => {
     if (screenVideoRef.current) {
       screenVideoRef.current.srcObject = screenStream || remoteScreenStream || null;
     }
   }, [screenStream, remoteScreenStream]);
 
-  // Автопрокрутка чату вниз
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
 
-  // Повний екран
   useEffect(() => {
     const handleFullscreenChange = () => {
       setIsFullscreen(Boolean(document.fullscreenElement));
@@ -133,7 +147,7 @@ export default function Room({
     return () => document.removeEventListener('fullscreenchange', handleFullscreenChange);
   }, []);
 
-  // Завантаження історії повідомлень з Supabase
+  // Історія чату
   useEffect(() => {
     const loadMessages = async () => {
       const { data, error } = await supabase
@@ -158,48 +172,69 @@ export default function Room({
     loadMessages();
   }, []);
 
-  // Створення / отримання WebRTC-з'єднання з конкретним учасником
-  const getOrCreatePeer = useCallback(
-    (peerId, isInitiator = false) => {
-      if (peersRef.current[peerId]) return peersRef.current[peerId];
+  const flushIceQueue = useCallback(async (kind, peerId, pc) => {
+    const queue = pendingIceRef.current[kind]?.[peerId] || [];
+    pendingIceRef.current[kind][peerId] = [];
+    for (const candidate of queue) {
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch (err) {
+        console.error(`ICE error (${kind}):`, err);
+      }
+    }
+  }, []);
 
+  const closePeer = useCallback((kind, peerId) => {
+    const pc = peersRef.current[kind]?.[peerId];
+    if (pc) {
+      pc.close();
+      delete peersRef.current[kind][peerId];
+    }
+    if (pendingIceRef.current[kind]) {
+      delete pendingIceRef.current[kind][peerId];
+    }
+  }, []);
+
+  const createPeerConnection = useCallback(
+    (kind, peerId) => {
+      closePeer(kind, peerId);
       const pc = new RTCPeerConnection(ICE_SERVERS);
-      peersRef.current[peerId] = pc;
+      peersRef.current[kind][peerId] = pc;
 
-      // Додаємо локальні треки камери/мікрофона, якщо є
-      if (localStreamRef.current) {
-        localStreamRef.current.getTracks().forEach((track) => {
-          pc.addTrack(track, localStreamRef.current);
+      const sourceStream = kind === 'cam' ? localStreamRef.current : screenStreamRef.current;
+      if (sourceStream) {
+        sourceStream.getTracks().forEach((track) => {
+          pc.addTrack(track, sourceStream);
         });
       }
 
-      // Додаємо локальний екран, якщо зараз транслюємо
-      if (screenStreamRef.current) {
-        screenStreamRef.current.getTracks().forEach((track) => {
-          pc.addTrack(track, screenStreamRef.current);
-        });
-      }
-
-      // Отримання вхідного потоку від співрозмовника
       pc.ontrack = (event) => {
-        const stream = event.streams[0];
-        if (!stream) return;
+        const track = event.track;
+        const stream = event.streams?.[0] || new MediaStream([track]);
 
-        // Якщо трек має велику роздільність або схожий на екран — показуємо в головному вікні
-        const videoTrack = stream.getVideoTracks()[0];
-        const label = videoTrack?.label?.toLowerCase() || '';
-        const settings = videoTrack?.getSettings?.() || {};
-        const looksLikeScreen =
-          label.includes('screen') ||
-          label.includes('window') ||
-          label.includes('tab') ||
-          label.includes('display') ||
-          (settings.width && settings.width >= 1024);
-
-        if (looksLikeScreen) {
-          setRemoteScreenStream(stream);
-        } else {
-          setRemoteCamStream(stream);
+        if (kind === 'cam') {
+          if (track.kind === 'audio') {
+            setRemoteAudioStream((prev) => {
+              const next = prev || new MediaStream();
+              next.getAudioTracks().forEach((t) => next.removeTrack(t));
+              next.addTrack(track);
+              return next;
+            });
+          }
+          if (track.kind === 'video') {
+            setRemoteCamStream(stream);
+          }
+        } else if (kind === 'screen') {
+          if (track.kind === 'video') {
+            setRemoteScreenStream(stream);
+          }
+          if (track.kind === 'audio') {
+            setRemoteAudioStream((prev) => {
+              const next = prev || new MediaStream();
+              next.addTrack(track);
+              return next;
+            });
+          }
         }
       };
 
@@ -209,6 +244,7 @@ export default function Room({
             type: 'broadcast',
             event: 'webrtc-ice',
             payload: {
+              kind,
               from: user.id,
               to: peerId,
               candidate: event.candidate,
@@ -218,53 +254,46 @@ export default function Room({
       };
 
       pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-          delete peersRef.current[peerId];
+        if (
+          pc.connectionState === 'failed' ||
+          pc.connectionState === 'closed' ||
+          pc.connectionState === 'disconnected'
+        ) {
+          if (kind === 'cam') setRemoteCamStream(null);
+          if (kind === 'screen') setRemoteScreenStream(null);
         }
       };
 
-      if (isInitiator) {
-        pc.onnegotiationneeded = async () => {
-          try {
-            const offer = await pc.createOffer();
-            await pc.setLocalDescription(offer);
-            channelRef.current?.send({
-              type: 'broadcast',
-              event: 'webrtc-offer',
-              payload: { from: user.id, to: peerId, offer },
-            });
-          } catch (err) {
-            console.error('Помилка створення WebRTC offer:', err);
-          }
-        };
-      }
-
       return pc;
     },
-    [user.id]
+    [closePeer, user.id]
   );
 
-  // Реакція на зміну локальних потоків (відправляємо оновлення іншому учаснику)
-  const renegociateWithAllPeers = useCallback(async () => {
-    const peerIds = Object.keys(peersRef.current);
-    for (const peerId of peerIds) {
-      const pc = peersRef.current[peerId];
-      if (!pc) continue;
+  const sendOfferToPeer = useCallback(
+    async (kind, peerId, stream) => {
+      if (!channelRef.current || !peerId || peerId === user.id) return;
+      const pc = createPeerConnection(kind, peerId);
+      if (stream) {
+        stream.getTracks().forEach((track) => {
+          pc.addTrack(track, stream);
+        });
+      }
       try {
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
-        channelRef.current?.send({
+        channelRef.current.send({
           type: 'broadcast',
           event: 'webrtc-offer',
-          payload: { from: user.id, to: peerId, offer },
+          payload: { kind, from: user.id, to: peerId, offer },
         });
       } catch (err) {
-        console.error('Помилка ренегоціації WebRTC:', err);
+        console.error(`Offer error (${kind}):`, err);
       }
-    }
-  }, [user.id]);
+    },
+    [createPeerConnection, user.id]
+  );
 
-  // Підключення до єдиної кімнати Supabase Realtime (Presence + Чат + WebRTC Signaling)
+  // Realtime: Presence + Чат + WebRTC Signaling
   useEffect(() => {
     const channel = supabase.channel(`room:${ROOM_ID}`, {
       config: {
@@ -279,92 +308,91 @@ export default function Room({
       const state = channel.presenceState();
       const users = [];
       Object.values(state).forEach((entries) => {
-        if (entries && entries.length > 0) {
-          users.push(entries[0]);
-        }
+        if (entries && entries.length > 0) users.push(entries[0]);
       });
       setOnlineUsers(users);
     };
 
     channel
       .on('presence', { event: 'sync' }, syncPresence)
-      .on('presence', { event: 'join' }, ({ key, newPresences }) => {
+      .on('presence', { event: 'join' }, ({ key }) => {
         syncPresence();
-        if (key !== user.id) {
-          // Щоб уникнути колізій, ініціатором виступає той, у кого id менший за алфавітом
-          const isInitiator = user.id < key;
-          if (isInitiator) {
-            const pc = getOrCreatePeer(key, true);
-            pc.createOffer()
-              .then((offer) => pc.setLocalDescription(offer))
-              .then(() => {
-                channel.send({
-                  type: 'broadcast',
-                  event: 'webrtc-offer',
-                  payload: { from: user.id, to: key, offer: pc.localDescription },
-                });
-              })
-              .catch(console.error);
-          }
+        if (key === user.id) return;
+        if (localStreamRef.current) {
+          sendOfferToPeer('cam', key, localStreamRef.current);
+        }
+        if (screenStreamRef.current) {
+          sendOfferToPeer('screen', key, screenStreamRef.current);
         }
       })
       .on('presence', { event: 'leave' }, ({ key }) => {
         syncPresence();
-        if (peersRef.current[key]) {
-          peersRef.current[key].close();
-          delete peersRef.current[key];
-        }
+        closePeer('cam', key);
+        closePeer('screen', key);
         if (key !== user.id) {
           setRemoteCamStream(null);
           setRemoteScreenStream(null);
+          setRemoteAudioStream(null);
         }
       })
-      // Сигналінг WebRTC
       .on('broadcast', { event: 'webrtc-offer' }, async ({ payload }) => {
-        if (payload.to !== user.id) return;
-        const pc = getOrCreatePeer(payload.from, false);
+        const { kind = 'cam', from, to, offer } = payload || {};
+        if (to !== user.id) return;
+        const pc = createPeerConnection(kind, from);
         try {
-          await pc.setRemoteDescription(new RTCSessionDescription(payload.offer));
+          await pc.setRemoteDescription(new RTCSessionDescription(offer));
+          await flushIceQueue(kind, from, pc);
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
           channel.send({
             type: 'broadcast',
             event: 'webrtc-answer',
-            payload: { from: user.id, to: payload.from, answer },
+            payload: { kind, from: user.id, to: from, answer },
           });
         } catch (err) {
-          console.error('Помилка обробки offer:', err);
+          console.error(`Answer error (${kind}):`, err);
         }
       })
       .on('broadcast', { event: 'webrtc-answer' }, async ({ payload }) => {
-        if (payload.to !== user.id) return;
-        const pc = peersRef.current[payload.from];
+        const { kind = 'cam', from, to, answer } = payload || {};
+        if (to !== user.id) return;
+        const pc = peersRef.current[kind]?.[from];
         if (!pc) return;
         try {
-          await pc.setRemoteDescription(new RTCSessionDescription(payload.answer));
+          await pc.setRemoteDescription(new RTCSessionDescription(answer));
+          await flushIceQueue(kind, from, pc);
         } catch (err) {
-          console.error('Помилка обробки answer:', err);
+          console.error(`Set remote answer error (${kind}):`, err);
         }
       })
       .on('broadcast', { event: 'webrtc-ice' }, async ({ payload }) => {
-        if (payload.to !== user.id) return;
-        const pc = peersRef.current[payload.from];
-        if (!pc) return;
+        const { kind = 'cam', from, to, candidate } = payload || {};
+        if (to !== user.id || !candidate) return;
+        const pc = peersRef.current[kind]?.[from];
+        if (!pc || !pc.remoteDescription) {
+          if (!pendingIceRef.current[kind][from]) pendingIceRef.current[kind][from] = [];
+          pendingIceRef.current[kind][from].push(candidate);
+          return;
+        }
         try {
-          await pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
+          await pc.addIceCandidate(new RTCIceCandidate(candidate));
         } catch (err) {
-          console.error('Помилка додавання ICE candidate:', err);
+          console.error(`Add ICE error (${kind}):`, err);
         }
       })
-      // Живі повідомлення в чаті (також дублюються в таблиці)
       .on('broadcast', { event: 'chat-message' }, ({ payload }) => {
         setMessages((prev) => {
           if (prev.some((m) => m.id === payload.id)) return prev;
           return [...prev, payload];
         });
       })
-      .on('broadcast', { event: 'screen-stopped' }, () => {
+      .on('broadcast', { event: 'screen-stopped' }, ({ payload }) => {
+        closePeer('screen', payload?.from);
         setRemoteScreenStream(null);
+      })
+      .on('broadcast', { event: 'cam-stopped' }, ({ payload }) => {
+        closePeer('cam', payload?.from);
+        setRemoteCamStream(null);
       })
       .subscribe(async (status) => {
         if (status === 'SUBSCRIBED') {
@@ -373,31 +401,36 @@ export default function Room({
             id: user.id,
             name: user.name,
             avatar: user.avatar || null,
-            isCamOn: false,
-            isSharing: false,
           });
         }
       });
 
     return () => {
-      Object.values(peersRef.current).forEach((pc) => pc.close());
-      peersRef.current = {};
+      Object.keys(peersRef.current.cam).forEach((id) => closePeer('cam', id));
+      Object.keys(peersRef.current.screen).forEach((id) => closePeer('screen', id));
       supabase.removeChannel(channel);
       channelRef.current = null;
       setIsChannelReady(false);
     };
-  }, [user.id, user.name, user.avatar, getOrCreatePeer]);
+  }, [user.id, user.name, user.avatar, closePeer, createPeerConnection, flushIceQueue, sendOfferToPeer]);
 
-  // Очищення медіа при виході
   useEffect(() => {
     return () => {
-      localStreamRef.current?.getTracks().forEach((track) => track.stop());
-      screenStreamRef.current?.getTracks().forEach((track) => track.stop());
+      localStreamRef.current?.getTracks().forEach((t) => t.stop());
+      screenStreamRef.current?.getTracks().forEach((t) => t.stop());
     };
   }, []);
 
   const otherParticipant = onlineUsers.find((u) => u.id !== user.id) || null;
   const activeScreenStream = screenStream || remoteScreenStream;
+
+  const unlockAudio = () => {
+    if (!remoteAudioRef.current) return;
+    remoteAudioRef.current
+      .play()
+      .then(() => setNeedsAudioUnlock(false))
+      .catch(() => {});
+  };
 
   const toggleTheme = () => {
     if (!setTheme) return;
@@ -409,13 +442,10 @@ export default function Room({
     if (!target) return;
     try {
       if (!document.fullscreenElement && !isFullscreen) {
-        if (target.requestFullscreen) {
-          await target.requestFullscreen();
-        } else if (screenVideoRef.current?.webkitEnterFullscreen) {
+        if (target.requestFullscreen) await target.requestFullscreen();
+        else if (screenVideoRef.current?.webkitEnterFullscreen) {
           screenVideoRef.current.webkitEnterFullscreen();
-        } else {
-          setIsFullscreen(true);
-        }
+        } else setIsFullscreen(true);
       } else {
         if (document.fullscreenElement && document.exitFullscreen) {
           await document.exitFullscreen();
@@ -427,42 +457,49 @@ export default function Room({
     }
   };
 
+  const syncCamToOthers = useCallback(
+    async (stream) => {
+      const peerIds = onlineUsers.map((u) => u.id).filter((id) => id !== user.id);
+      for (const peerId of peerIds) {
+        await sendOfferToPeer('cam', peerId, stream);
+      }
+    },
+    [onlineUsers, sendOfferToPeer, user.id]
+  );
+
   const toggleCamera = async (customFacingMode = facingMode) => {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      alert('Браузер заблокував доступ до камери. Відкрий сайт по HTTPS.');
+    if (!navigator.mediaDevices?.getUserMedia) {
+      alert('Камера доступна лише по HTTPS.');
       return;
     }
 
     if (isCamOn && customFacingMode === facingMode) {
-      localStream?.getVideoTracks().forEach((track) => track.stop());
+      localStream?.getTracks().forEach((t) => t.stop());
+      setLocalStream(null);
       setIsCamOn(false);
-    } else {
-      try {
-        localStream?.getVideoTracks().forEach((track) => track.stop());
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: customFacingMode },
-          audio: isMicOn,
-        });
-        setLocalStream(stream);
-        setFacingMode(customFacingMode);
-        setIsCamOn(true);
+      Object.keys(peersRef.current.cam).forEach((id) => closePeer('cam', id));
+      channelRef.current?.send({
+        type: 'broadcast',
+        event: 'cam-stopped',
+        payload: { from: user.id },
+      });
+      return;
+    }
 
-        // Додаємо треки до існуючих WebRTC-з'єднань
-        Object.values(peersRef.current).forEach((pc) => {
-          stream.getTracks().forEach((track) => {
-            const sender = pc.getSenders().find((s) => s.track?.kind === track.kind);
-            if (sender) {
-              sender.replaceTrack(track);
-            } else {
-              pc.addTrack(track, stream);
-            }
-          });
-        });
-        await renegociateWithAllPeers();
-      } catch (err) {
-        console.error('Помилка доступу до камери:', err);
-        alert('Не вдалося отримати доступ до камери. Перевір дозволи у браузері.');
-      }
+    try {
+      localStream?.getTracks().forEach((t) => t.stop());
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: customFacingMode },
+        audio: isMicOn,
+      });
+      localStreamRef.current = stream;
+      setLocalStream(stream);
+      setFacingMode(customFacingMode);
+      setIsCamOn(true);
+      await syncCamToOthers(stream);
+    } catch (err) {
+      console.error('Camera error:', err);
+      alert('Не вдалося отримати доступ до камери.');
     }
   };
 
@@ -472,53 +509,53 @@ export default function Room({
   };
 
   const toggleMic = async () => {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    if (!navigator.mediaDevices?.getUserMedia) {
       alert('Мікрофон доступний лише по HTTPS.');
       return;
     }
 
     if (isMicOn) {
-      localStream?.getAudioTracks().forEach((track) => track.stop());
+      localStream?.getAudioTracks().forEach((t) => t.stop());
       setIsMicOn(false);
-    } else {
-      try {
-        const audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        if (localStream) {
-          audioStream.getAudioTracks().forEach((track) => localStream.addTrack(track));
-        } else {
-          setLocalStream(audioStream);
-        }
-        setIsMicOn(true);
-
-        Object.values(peersRef.current).forEach((pc) => {
-          audioStream.getAudioTracks().forEach((track) => {
-            const sender = pc.getSenders().find((s) => s.track?.kind === 'audio');
-            if (sender) {
-              sender.replaceTrack(track);
-            } else {
-              pc.addTrack(track, localStream || audioStream);
-            }
-          });
-        });
-        await renegociateWithAllPeers();
-      } catch (err) {
-        alert('Не вдалося увімкнути мікрофон: ' + err.message);
+      if (localStream && localStream.getVideoTracks().length === 0) {
+        setLocalStream(null);
+        localStreamRef.current = null;
       }
+      return;
+    }
+
+    try {
+      const audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      let combined = localStreamRef.current;
+      if (combined) {
+        combined.getAudioTracks().forEach((t) => combined.removeTrack(t));
+        audioStream.getAudioTracks().forEach((t) => combined.addTrack(t));
+      } else {
+        combined = audioStream;
+      }
+      localStreamRef.current = combined;
+      setLocalStream(combined);
+      setIsMicOn(true);
+      await syncCamToOthers(combined);
+    } catch (err) {
+      alert('Не вдалося увімкнути мікрофон: ' + err.message);
     }
   };
 
   const stopScreenShare = useCallback(() => {
     if (screenStreamRef.current) {
-      screenStreamRef.current.getTracks().forEach((track) => track.stop());
+      screenStreamRef.current.getTracks().forEach((t) => t.stop());
+      screenStreamRef.current = null;
       setScreenStream(null);
       setIsFullscreen(false);
+      Object.keys(peersRef.current.screen).forEach((id) => closePeer('screen', id));
       channelRef.current?.send({
         type: 'broadcast',
         event: 'screen-stopped',
         payload: { from: user.id },
       });
     }
-  }, [user.id]);
+  }, [closePeer, user.id]);
 
   const toggleScreenShare = async () => {
     if (screenStream) {
@@ -532,23 +569,17 @@ export default function Room({
         video: true,
         audio: true,
       });
-
-      stream.getVideoTracks()[0].onended = () => {
-        stopScreenShare();
-      };
-
+      stream.getVideoTracks()[0].onended = () => stopScreenShare();
+      screenStreamRef.current = stream;
       setScreenStream(stream);
       setShowPiPCamera(true);
 
-      // Додаємо треки екрана всім підключеним учасникам
-      Object.values(peersRef.current).forEach((pc) => {
-        stream.getTracks().forEach((track) => {
-          pc.addTrack(track, stream);
-        });
-      });
-      await renegociateWithAllPeers();
+      const peerIds = onlineUsers.map((u) => u.id).filter((id) => id !== user.id);
+      for (const peerId of peerIds) {
+        await sendOfferToPeer('screen', peerId, stream);
+      }
     } catch (err) {
-      console.error('Трансляцію скасовано:', err);
+      console.error('Screen share cancelled:', err);
     }
   };
 
@@ -565,18 +596,15 @@ export default function Room({
       createdAt: new Date().toISOString(),
     };
 
-    // Миттєво показуємо у себе
     setMessages((prev) => [...prev, msgObj]);
     setNewMessage('');
 
-    // Розсилаємо миттєво через Realtime
     channelRef.current?.send({
       type: 'broadcast',
       event: 'chat-message',
       payload: msgObj,
     });
 
-    // Зберігаємо в історію Supabase
     await supabase.from('room_messages').insert({
       id: msgObj.id,
       room_id: ROOM_ID,
@@ -609,8 +637,9 @@ export default function Room({
       }`}
     >
       {isChristmas && <Snowfall />}
+      <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
 
-      {/* ЛІВА ЧАСТИНА: Головний екран перегляду та нижня панель керування */}
+      {/* ЛІВА ЧАСТИНА */}
       <div className={`flex-1 flex flex-col justify-between border rounded-2xl p-4 relative z-10 ${panelClass}`}>
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2 flex-wrap">
@@ -629,14 +658,24 @@ export default function Room({
               <Users className="w-3.5 h-3.5" strokeWidth={2.2} />
               <span>В кімнаті: {onlineUsers.length || 1}</span>
             </div>
+
+            {needsAudioUnlock && (
+              <button
+                type="button"
+                onClick={unlockAudio}
+                className="press-btn inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-amber-500 text-slate-950 font-bold text-[11px]"
+              >
+                <Volume2 className="w-3.5 h-3.5" strokeWidth={2.4} />
+                <span>Увімкнути звук співрозмовника</span>
+              </button>
+            )}
           </div>
 
           <div className="text-[11px] opacity-80">
-            +5 печеньок через: <strong>{minsLeft}:{String(secsLeft).padStart(2, '0')}</strong> (кожні 20 хв)
+            +5 печеньок через: <strong>{minsLeft}:{String(secsLeft).padStart(2, '0')}</strong>
           </div>
         </div>
 
-        {/* Область плеєра / демонстрації екрана */}
         <div
           ref={screenStageRef}
           className={`flex-1 border rounded-xl flex items-center justify-center relative overflow-hidden min-h-[360px] ${innerSurfaceClass} ${
@@ -740,7 +779,7 @@ export default function Room({
                     onClick={toggleScreenShare}
                     className={`press-btn group mt-2 text-xs font-medium px-4 py-2.5 rounded-xl inline-flex items-center space-x-2 border ${primaryBtnClass}`}
                   >
-                    <Cast className="w-4 h-4 transition-transform group-hover:scale-110" strokeWidth={2.2} />
+                    <Cast className="w-4 h-4" strokeWidth={2.2} />
                     <span>Поділитися своїм екраном</span>
                   </button>
                 </>
@@ -753,35 +792,22 @@ export default function Room({
           )}
         </div>
 
-        {/* Нижня панель кнопок */}
         <div className="pt-4 flex items-center justify-between flex-wrap gap-2">
           <div className="flex items-center space-x-2 flex-wrap gap-y-2">
             <button
               onClick={toggleMic}
-              className={`press-btn group p-3 rounded-xl border ${
-                isMicOn ? primaryBtnClass : idleBtnClass
-              }`}
+              className={`press-btn group p-3 rounded-xl border ${isMicOn ? primaryBtnClass : idleBtnClass}`}
               title={isMicOn ? 'Вимкнути мікрофон' : 'Увімкнути мікрофон'}
             >
-              {isMicOn ? (
-                <Mic className="w-5 h-5" strokeWidth={2.2} />
-              ) : (
-                <MicOff className="w-5 h-5" strokeWidth={2.2} />
-              )}
+              {isMicOn ? <Mic className="w-5 h-5" strokeWidth={2.2} /> : <MicOff className="w-5 h-5" strokeWidth={2.2} />}
             </button>
 
             <button
               onClick={() => toggleCamera()}
-              className={`press-btn group p-3 rounded-xl border ${
-                isCamOn ? primaryBtnClass : idleBtnClass
-              }`}
+              className={`press-btn group p-3 rounded-xl border ${isCamOn ? primaryBtnClass : idleBtnClass}`}
               title={isCamOn ? 'Вимкнути камеру' : 'Увімкнути камеру'}
             >
-              {isCamOn ? (
-                <Video className="w-5 h-5" strokeWidth={2.2} />
-              ) : (
-                <VideoOff className="w-5 h-5" strokeWidth={2.2} />
-              )}
+              {isCamOn ? <Video className="w-5 h-5" strokeWidth={2.2} /> : <VideoOff className="w-5 h-5" strokeWidth={2.2} />}
             </button>
 
             {isCamOn && (
@@ -857,7 +883,7 @@ export default function Room({
         </div>
       </div>
 
-      {/* ПРАВА ЧАСТИНА: Камери учасників + Спільний чат */}
+      {/* ПРАВА ЧАСТИНА */}
       <div className="w-full lg:w-80 flex flex-col gap-4 relative z-10">
         <div className={`border rounded-2xl p-4 space-y-3 ${panelClass}`}>
           <h4
@@ -868,10 +894,7 @@ export default function Room({
             Камери учасників ({onlineUsers.length || 1})
           </h4>
 
-          {/* Твоя камера */}
-          <div
-            className={`relative border rounded-xl aspect-video overflow-hidden flex items-center justify-center ${innerSurfaceClass}`}
-          >
+          <div className={`relative border rounded-xl aspect-video overflow-hidden flex items-center justify-center ${innerSurfaceClass}`}>
             {isCamOn ? (
               <video
                 ref={localVideoRef}
@@ -907,15 +930,12 @@ export default function Room({
                 isChristmas ? 'bg-red-950/90 border-red-300/25' : 'bg-slate-950/85 border-slate-800'
               }`}
             >
-              <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+              <span className="w-2 h-2 rounded-full bg-emerald-500" />
               <span className="text-[11px] font-medium text-white">{user.name} (Ти)</span>
             </div>
           </div>
 
-          {/* Другий учасник (Христя / твій телефон) */}
-          <div
-            className={`relative border rounded-xl aspect-video overflow-hidden flex items-center justify-center ${innerSurfaceClass}`}
-          >
+          <div className={`relative border rounded-xl aspect-video overflow-hidden flex items-center justify-center ${innerSurfaceClass}`}>
             {remoteCamStream ? (
               <video
                 ref={remoteCamVideoRef}
@@ -946,26 +966,15 @@ export default function Room({
                 isChristmas ? 'bg-red-950/90 border-red-300/25' : 'bg-slate-950/85 border-slate-800'
               }`}
             >
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  otherParticipant ? 'bg-emerald-500' : 'bg-slate-500'
-                }`}
-              ></span>
-              <span
-                className={`text-[11px] font-medium ${
-                  isChristmas ? 'text-red-100' : 'text-slate-300'
-                }`}
-              >
+              <span className={`w-2 h-2 rounded-full ${otherParticipant ? 'bg-emerald-500' : 'bg-slate-500'}`} />
+              <span className={`text-[11px] font-medium ${isChristmas ? 'text-red-100' : 'text-slate-300'}`}>
                 {otherParticipant ? `${otherParticipant.name} (в мережі)` : 'Очікування учасника...'}
               </span>
             </div>
           </div>
         </div>
 
-        {/* Спільний чат */}
-        <div
-          className={`flex-1 border rounded-2xl p-4 flex flex-col justify-between min-h-[260px] ${panelClass}`}
-        >
+        <div className={`flex-1 border rounded-2xl p-4 flex flex-col justify-between min-h-[260px] ${panelClass}`}>
           <h4
             className={`text-[11px] font-semibold uppercase tracking-wider mb-2 ${
               isChristmas ? 'text-red-200/85' : 'text-slate-400'
@@ -976,11 +985,7 @@ export default function Room({
 
           <div className="flex-1 overflow-y-auto space-y-2 my-2 pr-1 max-h-60">
             {messages.length === 0 ? (
-              <p
-                className={`text-xs italic text-center my-auto pt-12 ${
-                  isChristmas ? 'text-red-200/60' : 'text-slate-500'
-                }`}
-              >
+              <p className={`text-xs italic text-center my-auto pt-12 ${isChristmas ? 'text-red-200/60' : 'text-slate-500'}`}>
                 Тут будуть ваші повідомлення...
               </p>
             ) : (
@@ -999,11 +1004,7 @@ export default function Room({
                         : 'bg-slate-950 border-slate-800/80 mr-4'
                     }`}
                   >
-                    <span
-                      className={`font-semibold block mb-0.5 ${
-                        isChristmas ? 'text-red-200' : 'text-indigo-400'
-                      }`}
-                    >
+                    <span className={`font-semibold block mb-0.5 ${isChristmas ? 'text-red-200' : 'text-indigo-400'}`}>
                       {msg.sender}
                     </span>
                     <span className={isChristmas ? 'text-red-50' : 'text-slate-200'}>{msg.text}</span>
