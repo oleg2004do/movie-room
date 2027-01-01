@@ -68,11 +68,15 @@ export default function Room({
   const channelRef = useRef(null);
   const peersRef = useRef({}); // { [peerId]: RTCPeerConnection }
   const pendingIceRef = useRef({}); // { [peerId]: RTCIceCandidateInit[] }
+  const trackRoleRef = useRef(new WeakMap()); // RTCRtpSender -> 'cam' | 'mic' | 'screen'
+
   const camTrackRef = useRef(null);
   const micTrackRef = useRef(null);
   const screenTrackRef = useRef(null);
+
+  const remoteScreenStreamIdRef = useRef({}); // { [peerId]: streamId }
+  const remoteStreamsByPeerRef = useRef({}); // { [peerId]: Map<streamId, MediaStream> }
   const remoteAudioStreamRef = useRef(new MediaStream());
-  const remoteVideoBucketRef = useRef({}); // { [peerId]: MediaStream[] }
 
   const isChristmas = theme === 'christmas';
 
@@ -129,7 +133,7 @@ export default function Room({
     return () => document.removeEventListener('fullscreenchange', handleFullscreenChange);
   }, []);
 
-  // Історія чату
+  // Завантаження історії чату
   useEffect(() => {
     const loadMessages = async () => {
       const { data, error } = await supabase
@@ -167,26 +171,100 @@ export default function Room({
     return next;
   }, []);
 
-  const attachTrackToPeers = useCallback(async (track, stream) => {
-    const peerIds = Object.keys(peersRef.current);
-    for (const peerId of peerIds) {
-      const pc = peersRef.current[peerId];
-      if (!pc) continue;
+  const syncRemoteVideoViews = useCallback((peerId) => {
+    const map = remoteStreamsByPeerRef.current[peerId];
+    if (!map) return;
 
-      const sender = pc.getSenders().find((s) => s.track && s.track.kind === track.kind && (
-        track.kind !== 'video' || s.track === camTrackRef.current || s.track === screenTrackRef.current
-      ));
+    const screenId = remoteScreenStreamIdRef.current[peerId];
+    const allStreams = Array.from(map.values()).filter((s) =>
+      s.getVideoTracks().some((t) => t.readyState === 'live')
+    );
 
-      if (sender) {
-        await sender.replaceTrack(track).catch(() => {});
-      } else {
-        pc.addTrack(track, stream);
+    if (allStreams.length === 0) {
+      setRemoteScreenStream(null);
+      setRemoteCamStream(null);
+      return;
+    }
+
+    let screenCandidate = screenId ? map.get(screenId) || null : null;
+    if (!screenCandidate) {
+      screenCandidate =
+        allStreams.find((s) => {
+          const vt = s.getVideoTracks()[0];
+          const settings = vt?.getSettings?.() || {};
+          const lbl = (vt?.label || '').toLowerCase();
+          return (
+            lbl.includes('screen') ||
+            lbl.includes('window') ||
+            lbl.includes('tab') ||
+            (settings.width && settings.height && settings.width / settings.height > 1.75)
+          );
+        }) || null;
+    }
+
+    if (screenCandidate) {
+      setRemoteScreenStream(screenCandidate);
+      const camCandidate = allStreams.find((s) => s.id !== screenCandidate.id) || null;
+      setRemoteCamStream(camCandidate);
+    } else {
+      setRemoteScreenStream(null);
+      setRemoteCamStream(allStreams[allStreams.length - 1]);
+    }
+  }, []);
+
+  // Безпечне додавання / заміна / видалення треку без "A sender already exists"
+  const upsertTrackOnPeer = useCallback(async (pc, kind, track, stream, role) => {
+    const senders = pc.getSenders();
+    let sender = senders.find((s) => trackRoleRef.current.get(s) === role);
+
+    if (!sender && track) {
+      if (kind === 'audio') {
+        sender = senders.find((s) => s.track?.kind === 'audio') || null;
+      } else if (role === 'cam') {
+        sender =
+          senders.find(
+            (s) => s.track?.kind === 'video' && trackRoleRef.current.get(s) !== 'screen'
+          ) || null;
       }
+    }
 
+    if (sender) {
+      await sender.replaceTrack(track || null);
+      if (track) {
+        trackRoleRef.current.set(sender, role);
+      } else {
+        trackRoleRef.current.delete(sender);
+      }
+      return false;
+    }
+
+    if (!track) return false;
+
+    const targetStream = stream || new MediaStream([track]);
+    const newSender = pc.addTrack(track, targetStream);
+    trackRoleRef.current.set(newSender, role);
+    return true;
+  }, []);
+
+  const broadcastMediaState = useCallback(
+    (payload) => {
+      channelRef.current?.send({
+        type: 'broadcast',
+        event: 'media-state',
+        payload: { from: user.id, ...payload },
+      });
+    },
+    [user.id]
+  );
+
+  const sendOfferToPeer = useCallback(
+    async (peerId) => {
+      const pc = peersRef.current[peerId];
+      if (!pc || !channelRef.current) return;
       try {
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
-        channelRef.current?.send({
+        channelRef.current.send({
           type: 'broadcast',
           event: 'webrtc-offer',
           payload: { from: user.id, to: peerId, offer },
@@ -194,8 +272,28 @@ export default function Room({
       } catch (err) {
         console.error('Offer error:', err);
       }
-    }
-  }, [user.id]);
+    },
+    [user.id]
+  );
+
+  const syncTrackToAllPeers = useCallback(
+    async (kind, track, stream, role) => {
+      const peerIds = Object.keys(peersRef.current);
+      for (const peerId of peerIds) {
+        const pc = peersRef.current[peerId];
+        if (!pc) continue;
+        try {
+          const addedNewSender = await upsertTrackOnPeer(pc, kind, track, stream, role);
+          if (addedNewSender || pc.signalingState === 'stable') {
+            await sendOfferToPeer(peerId);
+          }
+        } catch (err) {
+          console.error(`Sync ${role} error:`, err);
+        }
+      }
+    },
+    [sendOfferToPeer, upsertTrackOnPeer]
+  );
 
   const flushIceQueue = useCallback(async (peerId, pc) => {
     const queue = pendingIceRef.current[peerId] || [];
@@ -207,86 +305,77 @@ export default function Room({
     }
   }, []);
 
-  const createPeer = useCallback((peerId) => {
-    if (peersRef.current[peerId]) return peersRef.current[peerId];
+  const createPeer = useCallback(
+    (peerId) => {
+      if (peersRef.current[peerId]) return peersRef.current[peerId];
 
-    const pc = new RTCPeerConnection(ICE_SERVERS);
-    peersRef.current[peerId] = pc;
-    remoteVideoBucketRef.current[peerId] = [];
+      const pc = new RTCPeerConnection(ICE_SERVERS);
+      peersRef.current[peerId] = pc;
+      remoteStreamsByPeerRef.current[peerId] = new Map();
 
-    const currentLocal = new MediaStream();
-    if (camTrackRef.current) currentLocal.addTrack(camTrackRef.current);
-    if (micTrackRef.current) currentLocal.addTrack(micTrackRef.current);
-    currentLocal.getTracks().forEach((t) => pc.addTrack(t, currentLocal));
-
-    if (screenTrackRef.current) {
-      const screenMs = new MediaStream([screenTrackRef.current]);
-      pc.addTrack(screenTrackRef.current, screenMs);
-    }
-
-    pc.ontrack = (event) => {
-      const { track, streams } = event;
-      if (track.kind === 'audio') {
-        remoteAudioStreamRef.current.getAudioTracks().forEach((t) => {
-          if (t.id !== track.id) remoteAudioStreamRef.current.removeTrack(t);
-        });
-        remoteAudioStreamRef.current.addTrack(track);
-        if (remoteAudioRef.current) {
-          remoteAudioRef.current.srcObject = remoteAudioStreamRef.current;
-          remoteAudioRef.current.muted = false;
-          remoteAudioRef.current.play().then(() => setNeedsAudioUnlock(false)).catch(() => setNeedsAudioUnlock(true));
-        }
-        return;
+      if (camTrackRef.current) {
+        const s = new MediaStream([camTrackRef.current]);
+        const sender = pc.addTrack(camTrackRef.current, s);
+        trackRoleRef.current.set(sender, 'cam');
+      }
+      if (micTrackRef.current) {
+        const s = new MediaStream([micTrackRef.current]);
+        const sender = pc.addTrack(micTrackRef.current, s);
+        trackRoleRef.current.set(sender, 'mic');
+      }
+      if (screenTrackRef.current) {
+        const s = new MediaStream([screenTrackRef.current]);
+        const sender = pc.addTrack(screenTrackRef.current, s);
+        trackRoleRef.current.set(sender, 'screen');
       }
 
-      if (track.kind === 'video') {
-        const stream = streams?.[0] || new MediaStream([track]);
-        const bucket = remoteVideoBucketRef.current[peerId] || [];
-        if (!bucket.some((s) => s.id === stream.id)) {
-          bucket.push(stream);
-          remoteVideoBucketRef.current[peerId] = bucket;
-        }
-
-        // Перший відеопотік зазвичай камера, другий (або з ширшим кадром) — демонстрація екрана
-        const screenCandidate = bucket.find((s) => {
-          const vt = s.getVideoTracks()[0];
-          const settings = vt?.getSettings?.() || {};
-          const label = (vt?.label || '').toLowerCase();
-          return (
-            label.includes('screen') ||
-            label.includes('window') ||
-            label.includes('tab') ||
-            (settings.width && settings.height && settings.width / settings.height > 1.75)
-          );
-        });
-
-        if (bucket.length === 1) {
-          if (screenCandidate) {
-            setRemoteScreenStream(screenCandidate);
-          } else {
-            setRemoteCamStream(bucket[0]);
+      pc.ontrack = (event) => {
+        const { track, streams } = event;
+        if (track.kind === 'audio') {
+          remoteAudioStreamRef.current.getAudioTracks().forEach((t) => {
+            if (t.id !== track.id) remoteAudioStreamRef.current.removeTrack(t);
+          });
+          remoteAudioStreamRef.current.addTrack(track);
+          if (remoteAudioRef.current) {
+            remoteAudioRef.current.srcObject = remoteAudioStreamRef.current;
+            remoteAudioRef.current.muted = false;
+            remoteAudioRef.current
+              .play()
+              .then(() => setNeedsAudioUnlock(false))
+              .catch(() => setNeedsAudioUnlock(true));
           }
-        } else {
-          const chosenScreen = screenCandidate || bucket[bucket.length - 1];
-          const chosenCam = bucket.find((s) => s.id !== chosenScreen.id) || bucket[0];
-          setRemoteScreenStream(chosenScreen);
-          setRemoteCamStream(chosenCam);
+          return;
         }
-      }
-    };
 
-    pc.onicecandidate = (event) => {
-      if (event.candidate && channelRef.current) {
-        channelRef.current.send({
-          type: 'broadcast',
-          event: 'webrtc-ice',
-          payload: { from: user.id, to: peerId, candidate: event.candidate },
-        });
-      }
-    };
+        if (track.kind === 'video') {
+          const stream = streams?.[0] || new MediaStream([track]);
+          const map = remoteStreamsByPeerRef.current[peerId] || new Map();
+          map.set(stream.id, stream);
+          remoteStreamsByPeerRef.current[peerId] = map;
 
-    return pc;
-  }, [user.id]);
+          track.onended = () => {
+            map.delete(stream.id);
+            syncRemoteVideoViews(peerId);
+          };
+
+          syncRemoteVideoViews(peerId);
+        }
+      };
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate && channelRef.current) {
+          channelRef.current.send({
+            type: 'broadcast',
+            event: 'webrtc-ice',
+            payload: { from: user.id, to: peerId, candidate: event.candidate },
+          });
+        }
+      };
+
+      return pc;
+    },
+    [syncRemoteVideoViews, user.id]
+  );
 
   // Realtime: Presence + Чат + WebRTC Signaling
   useEffect(() => {
@@ -312,17 +401,18 @@ export default function Room({
       .on('presence', { event: 'join' }, async ({ key }) => {
         syncPresence();
         if (key === user.id) return;
+
+        // Повідомляємо нового учасника про наш активний екран (якщо є)
+        if (screenStreamRef.current) {
+          broadcastMediaState({
+            screenActive: true,
+            screenStreamId: screenStreamRef.current.id,
+          });
+        }
+
         if (user.id < key) {
-          const pc = createPeer(key);
-          try {
-            const offer = await pc.createOffer();
-            await pc.setLocalDescription(offer);
-            channel.send({
-              type: 'broadcast',
-              event: 'webrtc-offer',
-              payload: { from: user.id, to: key, offer },
-            });
-          } catch {}
+          createPeer(key);
+          await sendOfferToPeer(key);
         }
       })
       .on('presence', { event: 'leave' }, ({ key }) => {
@@ -331,11 +421,23 @@ export default function Room({
           peersRef.current[key].close();
           delete peersRef.current[key];
         }
-        delete remoteVideoBucketRef.current[key];
+        delete pendingIceRef.current[key];
+        delete remoteStreamsByPeerRef.current[key];
+        delete remoteScreenStreamIdRef.current[key];
         if (key !== user.id) {
           setRemoteCamStream(null);
           setRemoteScreenStream(null);
         }
+      })
+      .on('broadcast', { event: 'media-state' }, ({ payload }) => {
+        const { from, screenActive, screenStreamId } = payload || {};
+        if (!from || from === user.id) return;
+        if (screenActive && screenStreamId) {
+          remoteScreenStreamIdRef.current[from] = screenStreamId;
+        } else {
+          delete remoteScreenStreamIdRef.current[from];
+        }
+        syncRemoteVideoViews(from);
       })
       .on('broadcast', { event: 'webrtc-offer' }, async ({ payload }) => {
         const { from, to, offer } = payload || {};
@@ -384,9 +486,6 @@ export default function Room({
           return [...prev, payload];
         });
       })
-      .on('broadcast', { event: 'screen-stopped' }, () => {
-        setRemoteScreenStream(null);
-      })
       .subscribe(async (status) => {
         if (status === 'SUBSCRIBED') {
           setIsChannelReady(true);
@@ -408,7 +507,16 @@ export default function Room({
       channelRef.current = null;
       setIsChannelReady(false);
     };
-  }, [user.id, user.name, user.avatar, createPeer, flushIceQueue]);
+  }, [
+    user.id,
+    user.name,
+    user.avatar,
+    broadcastMediaState,
+    createPeer,
+    flushIceQueue,
+    sendOfferToPeer,
+    syncRemoteVideoViews,
+  ]);
 
   const otherParticipant = onlineUsers.find((u) => u.id !== user.id) || null;
   const activeScreenStream = screenStream || remoteScreenStream;
@@ -430,10 +538,13 @@ export default function Room({
     try {
       if (!document.fullscreenElement && !isFullscreen) {
         if (target.requestFullscreen) await target.requestFullscreen();
-        else if (screenVideoRef.current?.webkitEnterFullscreen) screenVideoRef.current.webkitEnterFullscreen();
-        else setIsFullscreen(true);
+        else if (screenVideoRef.current?.webkitEnterFullscreen) {
+          screenVideoRef.current.webkitEnterFullscreen();
+        } else setIsFullscreen(true);
       } else {
-        if (document.fullscreenElement && document.exitFullscreen) await document.exitFullscreen();
+        if (document.fullscreenElement && document.exitFullscreen) {
+          await document.exitFullscreen();
+        }
         setIsFullscreen(false);
       }
     } catch {
@@ -453,6 +564,7 @@ export default function Room({
       camTrackRef.current = null;
       setIsCamOn(false);
       rebuildLocalStream();
+      await syncTrackToAllPeers('video', null, null, 'cam');
       return;
     }
 
@@ -467,7 +579,7 @@ export default function Room({
       setFacingMode(customFacingMode);
       setIsCamOn(true);
       const nextStream = rebuildLocalStream();
-      if (nextStream) await attachTrackToPeers(track, nextStream);
+      await syncTrackToAllPeers('video', track, nextStream || stream, 'cam');
     } catch (err) {
       setMediaError(`Не вдалося увімкнути камеру: ${err.message}`);
     }
@@ -490,6 +602,7 @@ export default function Room({
       micTrackRef.current = null;
       setIsMicOn(false);
       rebuildLocalStream();
+      await syncTrackToAllPeers('audio', null, null, 'mic');
       return;
     }
 
@@ -502,44 +615,43 @@ export default function Room({
       micTrackRef.current = track;
       setIsMicOn(true);
       const nextStream = rebuildLocalStream();
-      if (nextStream) await attachTrackToPeers(track, nextStream);
+      await syncTrackToAllPeers('audio', track, nextStream || stream, 'mic');
     } catch (err) {
       setMediaError(`Не вдалося увімкнути мікрофон: ${err.message}`);
     }
   };
 
-  const stopScreenShare = useCallback(() => {
+  const stopScreenShare = useCallback(async () => {
     screenTrackRef.current?.stop();
     screenTrackRef.current = null;
     setScreenStream(null);
     setIsFullscreen(false);
-    channelRef.current?.send({
-      type: 'broadcast',
-      event: 'screen-stopped',
-      payload: { from: user.id },
-    });
-  }, [user.id]);
+    broadcastMediaState({ screenActive: false, screenStreamId: null });
+    await syncTrackToAllPeers('video', null, null, 'screen');
+  }, [broadcastMediaState, syncTrackToAllPeers]);
 
   const toggleScreenShare = async () => {
     setMediaError('');
     if (screenStream) {
-      stopScreenShare();
+      await stopScreenShare();
       return;
     }
     if (!canShareScreen) return;
 
     try {
-      // audio: false прибирає різкий шум/петлю зворотного зв'язку на старті
       const stream = await navigator.mediaDevices.getDisplayMedia({
         video: true,
         audio: false,
       });
       const track = stream.getVideoTracks()[0];
-      track.onended = () => stopScreenShare();
+      track.onended = () => {
+        stopScreenShare();
+      };
       screenTrackRef.current = track;
       setScreenStream(stream);
       setShowPiPCamera(true);
-      await attachTrackToPeers(track, stream);
+      broadcastMediaState({ screenActive: true, screenStreamId: stream.id });
+      await syncTrackToAllPeers('video', track, stream, 'screen');
     } catch (err) {
       setMediaError(`Трансляцію екрана не запущено: ${err.message}`);
     }
@@ -709,7 +821,7 @@ export default function Room({
                 <Film className="w-8 h-8" strokeWidth={2} />
               </div>
               <h3 className="text-lg font-bold text-white">Ніхто зараз не транслює екран</h3>
-              {canShareScreen && (
+              {canShareScreen ? (
                 <button
                   onClick={toggleScreenShare}
                   className={`press-btn group mt-2 text-xs font-medium px-4 py-2.5 rounded-xl inline-flex items-center space-x-2 border ${primaryBtnClass}`}
@@ -717,6 +829,10 @@ export default function Room({
                   <Cast className="w-4 h-4" strokeWidth={2.2} />
                   <span>Поділитися своїм екраном</span>
                 </button>
+              ) : (
+                <p className="text-xs text-slate-400">
+                  На телефоні можна дивитися стрім з ноутбука, вмикати камеру й мікрофон та писати в чат.
+                </p>
               )}
             </div>
           )}
